@@ -19,7 +19,7 @@ setup(
     zip_safe=False,
     include_package_data=True,
     platforms="any",
-    install_requires=["zeep", "tenacity", "requests", "warlock"],
+    install_requires=["tenacity", "requests", "warlock"],
     keywords=[
         "DataWald",
         "NetSuite",

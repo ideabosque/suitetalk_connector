@@ -21,7 +21,6 @@ include = [
 
 [tool.poetry.dependencies]
 python = "^3.6"
-zeep = "^4.0.0"
 tenacity = "^8.2.3"
 requests = "^2.25.1"
 warlock = "^2.0.1"
