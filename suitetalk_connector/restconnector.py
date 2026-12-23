@@ -861,19 +861,42 @@ class RESTConnector(object):
         select_values = {}
         if sublist:
             # sublist row field (e.g. commitInventory on item rows):
-            # locate a sample main record via the transactionLine table, then GET and scan row values
+            # locate a sample main record via the transactionLine table, then GET and scan row values.
+            # The sample query MUST be restricted to the requested transaction
+            # type: transactionLine spans ALL transaction types, so an
+            # unfiltered MIN(transaction) can return e.g. an itemFulfillment
+            # id and the follow-up GET /record/v1/salesOrder/{tid} fails with
+            # "Transaction type specified is incorrect" (production
+            # 2026-12-23). transaction.recordtype is verified lowercase.
             if record_type in self.TRANSACTION_RECORD_TYPES:
                 suiteql = (
                     f"SELECT {column} AS v, MIN(transaction) AS tid "
                     f"FROM transactionLine WHERE {column} IS NOT NULL "
+                    f"AND transaction IN (SELECT id FROM transaction "
+                    f"WHERE recordtype = '{record_type.lower()}') "
                     f"GROUP BY {column}"
                 )
                 rows = self.execute_suiteql(suiteql, limit=10)
                 for row in (rows or {}).get("items", [])[:5]:
-                    record = self.get_record(record_type, str(row.get("tid")))
+                    try:
+                        record = self.get_record(record_type, str(row.get("tid")))
+                    except Exception:
+                        # Sampling must stay lightweight and per-sample tolerant
+                        self.logger.exception(
+                            "Select-value sampling GET failed for %s/%s (tid=%s)",
+                            record_type,
+                            field,
+                            row.get("tid"),
+                        )
+                        continue
                     if not record:
                         continue
-                    for line in (record.get("item") or {}).get("items", []):
+                    # REST GET returns the sublist either as {"items": [...]}
+                    # or as a plain list depending on the record; handle both
+                    sub_items = record.get("item") or {}
+                    if isinstance(sub_items, dict):
+                        sub_items = sub_items.get("items", [])
+                    for line in sub_items:
                         ref = line.get(field)
                         if isinstance(ref, dict) and ref.get("refName"):
                             select_values[ref["refName"]] = str(ref.get("id"))
@@ -1880,6 +1903,14 @@ class RESTConnector(object):
 
         for _item in _items:
             sku = _item.get("sku")
+            if isinstance(sku, str):
+                # SuiteQL itemid = '...' is case-insensitive but NOT tolerant
+                # of leading/trailing whitespace (verified 2026-12-23: exact
+                # match OK, "sku " misses, TRIM() recovers); pipeline SKUs
+                # carrying padding silently missed every line item and
+                # surfaced as NetSuite 400 "You must enter at least one line
+                # item". Strip before the lookup.
+                sku = sku.strip()
             qty = _item.get("qty")
             commit_inventory = _item.get("commitInventory")
             lot_no_locs = _item.get("lot_no_locs")
@@ -2155,6 +2186,17 @@ class RESTConnector(object):
             if message:
                 transaction.update({"message": message})
 
+            if len(transaction_items) == 0:
+                # Every incoming line item was dropped by the SKU lookup.
+                # Fail locally with the per-SKU detail instead of letting
+                # NetSuite reject the body with the generic "You must enter
+                # at least one line item" 400 (which loses the missing-SKU
+                # context; observed in production 2026-12-23).
+                raise Exception(
+                    "All transaction line items were removed because the "
+                    f"items could not be found in NetSuite: {message or 'no detail'}"
+                )
+
             if record_type in ["binTransfer"]:
                 transaction.update(
                     {
@@ -2341,7 +2383,12 @@ class RESTConnector(object):
         # Create a new transaction
         record_response = self.add(record_type, transaction)
         record_id = record_response.get("id") if isinstance(record_response, dict) else None
-        record = self._get_record_after_create(record_type, record_id)
+        record = self._get_record_after_create(
+            record_type,
+            record_id,
+            lookup_field=record_lookup["field"] if record_lookup else None,
+            lookup_value=record_lookup_value,
+        )
 
         # Insert the customer deposit
         if record_type == "salesOrder" and payment_method in self.setting.get(
@@ -2389,7 +2436,10 @@ class RESTConnector(object):
             return None
         return record.get("tranId", record.get("tranid"))
 
-    def _get_record_after_create(self, record_type, record_id, attempts=5, delay=5):
+    def _get_record_after_create(
+        self, record_type, record_id, attempts=5, delay=5,
+        lookup_field=None, lookup_value=None,
+    ):
         """Read back a freshly created record with bounded retries.
 
         NetSuite returns a transient 500 UNEXPECTED_ERROR when a record is
@@ -2399,7 +2449,23 @@ class RESTConnector(object):
         idempotent, so retrying is safe; failing here would mark an already
         created transaction as failed and a production retry would duplicate
         the record.
+
+        The create response may also carry no id at all (observed
+        2026-12-23: a successful salesOrder POST whose body had no "id",
+        add() returned True). With lookup_field/lookup_value (the type's
+        configured lookup field, e.g. custbody_pct_so_ecomso) the fresh
+        record is resolved through a lookup instead of a nonsense GET of
+        record id None.
         """
+        if not record_id:
+            if lookup_field and lookup_value is not None:
+                return self.get_record_by_variables(
+                    record_type, **{lookup_field: lookup_value}
+                )
+            raise Exception(
+                f"The create of {record_type} returned no record id and no "
+                "lookup field/value was provided to resolve it."
+            )
         for attempt in range(1, attempts + 1):
             try:
                 return self.get_record(record_type, record_id)
