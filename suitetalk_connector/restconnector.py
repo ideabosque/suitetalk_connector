@@ -398,6 +398,22 @@ class RESTConnector(object):
         self.logger.error(response.content)
         raise Exception(response.content)
 
+    @staticmethod
+    def _json_default(obj):
+        """JSON encoder fallback for write bodies.
+
+        Pipeline data (e.g. DynamoDB) carries Decimal numbers that plain
+        json.dumps cannot encode (TypeError: Object of type Decimal is not
+        JSON serializable — seen in production on the salesOrder write path,
+        2026-12-23). REST accepts plain JSON numbers, so Decimal is emitted
+        as float.
+        """
+        if isinstance(obj, Decimal):
+            return float(obj)
+        raise TypeError(
+            f"Object of type {obj.__class__.__name__} is not JSON serializable"
+        )
+
     @retry(
         reraise=True,
         wait=wait_exponential(multiplier=1, max=60),
@@ -416,7 +432,7 @@ class RESTConnector(object):
             method,
             request_url,
             auth=self.auth,
-            data=json.dumps(record),
+            data=json.dumps(record, default=self._json_default),
             headers={"Content-Type": "application/json"},
         )
         if response.status_code in (200, 201, 204):
@@ -443,7 +459,7 @@ class RESTConnector(object):
             "PATCH",
             request_url,
             auth=self.auth,
-            data=json.dumps(record),
+            data=json.dumps(record, default=self._json_default),
             params=params or {},
             headers={"Content-Type": "application/json"},
         )
@@ -469,7 +485,7 @@ class RESTConnector(object):
             "PUT",
             request_url,
             auth=self.auth,
-            data=json.dumps(record),
+            data=json.dumps(record, default=self._json_default),
             headers={"Content-Type": "application/json"},
         )
         if response.status_code in (200, 201, 204):
@@ -1332,11 +1348,14 @@ class RESTConnector(object):
                     custom_fields[script_id] = value
                 elif type(value) == datetime:
                     custom_fields[script_id] = value.strftime(rest_datetime_format)
-                elif type(value) in (int, float):
+                elif type(value) in (int, float) or isinstance(value, Decimal):
                     # Numeric fields must stay JSON numbers: REST rejects the
                     # stringified form on Number fields with INVALID_VALUE
                     # (verified 2026-12-18, e.g. custentity_annual_revenue).
-                    custom_fields[script_id] = value
+                    # Pipeline Decimals (DynamoDB) follow the same rule.
+                    custom_fields[script_id] = (
+                        value if type(value) in (int, float) else float(value)
+                    )
                 else:
                     value = str(value)
                     if datetime_format_regex.match(value):
@@ -2317,12 +2336,12 @@ class RESTConnector(object):
 
                 # Add notes
                 self.insert_transaction_notes(notes, record.get("id"))
-            return record.get("tranId")
+            return self._record_tran_id(record)
 
         # Create a new transaction
         record_response = self.add(record_type, transaction)
         record_id = record_response.get("id") if isinstance(record_response, dict) else None
-        record = self.get_record(record_type, record_id)
+        record = self._get_record_after_create(record_type, record_id)
 
         # Insert the customer deposit
         if record_type == "salesOrder" and payment_method in self.setting.get(
@@ -2354,7 +2373,47 @@ class RESTConnector(object):
         if len(files) > 0:
             self.insert_transaction_files(files, record.get("id"), record_type)
 
-        return record.get("tranId")
+        return self._record_tran_id(record)
+
+    @staticmethod
+    def _record_tran_id(record):
+        """tranId read that works for SuiteQL lookup rows and REST record GETs.
+
+        SuiteQL rows carry lowercase keys ("tranid"); REST record GETs carry
+        camelCase ("tranId"). dict.get bypasses SoapRecord's alias-resolving
+        __getitem__, so a plain record.get("tranId") on a lookup row returns
+        None (observed 2026-12-23: the existing-record branch of
+        insert_update_transaction returned None as tgt_id).
+        """
+        if record is None:
+            return None
+        return record.get("tranId", record.get("tranid"))
+
+    def _get_record_after_create(self, record_type, record_id, attempts=5, delay=5):
+        """Read back a freshly created record with bounded retries.
+
+        NetSuite returns a transient 500 UNEXPECTED_ERROR when a record is
+        read back immediately after creation (server-side indexing lag;
+        observed 2026-12-23 on the salesOrder write path — the POST had
+        succeeded but the follow-up GET 500'd). The GET is read-only and
+        idempotent, so retrying is safe; failing here would mark an already
+        created transaction as failed and a production retry would duplicate
+        the record.
+        """
+        for attempt in range(1, attempts + 1):
+            try:
+                return self.get_record(record_type, record_id)
+            except Exception:
+                self.logger.exception(
+                    "Read-back of created %s %s failed (attempt %s/%s)",
+                    record_type,
+                    record_id,
+                    attempt,
+                    attempts,
+                )
+                if attempt == attempts:
+                    raise
+                time.sleep(delay)
 
     def get_contact_roles_list(self, contacts, company_internal_id=None):
         """Build the contact roles list — replaces SOAP get_contact_roles_list."""
