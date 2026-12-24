@@ -2176,6 +2176,7 @@ class RESTConnector(object):
                 transaction.update({"entity": {"id": str(vendor.get("id"))}})
 
         # Get transaction line items
+        transaction_items = []
         if transaction.get("items"):
             transaction_items, message = self.get_transaction_items(
                 record_type,
@@ -2394,6 +2395,14 @@ class RESTConnector(object):
         if record_type == "salesOrder" and payment_method in self.setting.get(
             "CREATE_CUSTOMER_DEPOSIT", []
         ):
+            # Payment must be computed from the resolved in-memory line items:
+            # the post-create read-back record can be a SuiteQL lookup row
+            # (create responses sometimes carry no id) or have its item
+            # sublist already expanded/replaced by _expand_subresources, so
+            # the old record.get("item", {}).get("items", []) summed 0 and
+            # insert_customer_deposit silently returned at payment == 0,
+            # dropping the deposit without any error (observed 2026-12-24:
+            # SO synced with tx_status S but no customerDeposit).
             customer_deposit = {
                 "sales_order_internal_id": record.get("id"),
                 "customer_internal_id": customer.get("id"),
@@ -2406,8 +2415,8 @@ class RESTConnector(object):
                 "payment_method": transaction.get("paymentMethod"),
                 "custom_form": "Standard Customer Deposit",
                 "payment": (
-                    sum([item.get("amount", 0) for item in record.get("item", {}).get("items", [])])
-                    + record.get("shippingCost", 0)
+                    sum([item.get("amount", 0) for item in transaction_items])
+                    + transaction.get("shippingCost", 0)
                 ),
                 "cc_approved": True,
             }
