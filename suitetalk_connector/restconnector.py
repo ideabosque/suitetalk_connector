@@ -399,6 +399,33 @@ class RESTConnector(object):
         raise Exception(response.content)
 
     @staticmethod
+    def _normalize_decimals(obj):
+        """Recursively convert Decimal values to float, in place.
+
+        Pipeline data (DynamoDB) carries Decimal numbers. Instead of guarding
+        every arithmetic site, the connector normalizes the payload once at
+        its entry boundaries (insert_update_transaction and
+        add/update/upsert): after this pass no Decimal survives, so mixed
+        float/Decimal arithmetic cannot recur. Conversion is in place — the
+        caller's dict identity and the pop side effects of
+        insert_update_transaction are preserved. json.dumps(
+        default=_json_default) stays as a final safety net.
+        """
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if isinstance(value, Decimal):
+                    obj[key] = float(value)
+                else:
+                    RESTConnector._normalize_decimals(value)
+        elif isinstance(obj, list):
+            for index, value in enumerate(obj):
+                if isinstance(value, Decimal):
+                    obj[index] = float(value)
+                else:
+                    RESTConnector._normalize_decimals(value)
+        return obj
+
+    @staticmethod
     def _json_default(obj):
         """JSON encoder fallback for write bodies.
 
@@ -421,6 +448,7 @@ class RESTConnector(object):
     )
     def add(self, record_type, record, external_id=None):
         """REST POST to create a record — replaces SOAP add(record)."""
+        record = self._normalize_decimals(record)
         request_url = f"{self.rest_services}/record/v1/{record_type}"
         method = "POST"
         if external_id:
@@ -449,6 +477,7 @@ class RESTConnector(object):
     )
     def update(self, record_type, record_id, record, params=None, use_external_id=False):
         """REST PATCH to update a record — replaces SOAP update(record)."""
+        record = self._normalize_decimals(record)
         if use_external_id:
             request_url = (
                 f"{self.rest_services}/record/v1/{record_type}/eid:{record_id}"
@@ -475,6 +504,7 @@ class RESTConnector(object):
     )
     def upsert(self, record_type, record_id, record, use_external_id=False):
         """REST PUT upsert a record — replaces SOAP upsert(record)."""
+        record = self._normalize_decimals(record)
         if use_external_id:
             request_url = (
                 f"{self.rest_services}/record/v1/{record_type}/eid:{record_id}"
@@ -2131,6 +2161,7 @@ class RESTConnector(object):
     def insert_update_transaction(self, record_type, transaction):
         """Insert/update a transaction — replaces SOAP insert_update_transaction."""
         self.logger.info(transaction)
+        transaction = self._normalize_decimals(transaction)
         payment_method = transaction.get("paymentMethod")
         notes = transaction.get("notes")
         files = transaction.get("files", [])
@@ -2416,7 +2447,7 @@ class RESTConnector(object):
                 "custom_form": "Standard Customer Deposit",
                 "payment": (
                     sum([item.get("amount", 0) for item in transaction_items])
-                    + transaction.get("shippingCost", 0)
+                    + float(transaction.get("shippingCost", 0) or 0)
                 ),
                 "cc_approved": True,
             }
